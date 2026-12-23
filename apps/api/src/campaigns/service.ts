@@ -19,6 +19,24 @@ const now = () => new Date().toISOString();
 const wait = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 
 /**
+ * A WhatsApp send that never settles would hold the account-wide serial queue
+ * forever, silently stopping every campaign on the account. The timeout turns
+ * that hang into an ordinary failed delivery so the queue keeps moving.
+ */
+const SEND_TIMEOUT_MS = 180_000;
+
+function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), milliseconds);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+/**
  * One hour of the send plan: how many sends the account may deliver, how far
  * apart they are spread, and when that hour ends.
  */
@@ -80,6 +98,11 @@ export type CampaignPacing = {
    * without a fresh quiet window, because a healthy connection was never lost.
    */
   reconnectFlapSeconds?: number;
+  /**
+   * Upper bound on one WhatsApp send before it is treated as failed. Tests
+   * inject a short value so a hung socket is observable without waiting.
+   */
+  sendTimeoutMs?: number;
 };
 
 export const DEFAULT_PACING: CampaignPacing = {
@@ -281,6 +304,10 @@ export class CampaignService {
   // Targets this process is actively sending. resume()/start() must not heal
   // these back to QUEUED: the network call may still be in flight.
   private readonly inFlightTargets = new Set<string>();
+  // The target each campaign worker currently holds, so an unexpected worker
+  // error can release it instead of leaving it stranded in SENDING.
+  private readonly activeWorkerTargets = new Map<string, string>();
+  private workerWatchdog: NodeJS.Timeout | null = null;
   // Last successful targetAllGroups reconciliation per campaign, in ms.
   private lastAllGroupReconcile = new Map<string, number>();
   // After the connection returns, sends stay gated until this wall-clock time.
@@ -1029,6 +1056,37 @@ export class CampaignService {
     }
     await this.resumeRunningWorkers();
     await this.sweepAutoResumes();
+    this.startWorkerWatchdog();
+  }
+
+  /**
+   * Safety net: a RUNNING campaign must always have a worker. A worker can
+   * exit during a disconnect, hit an unexpected error, or lose a stop/start
+   * race; without this sweep the campaign would sit silently idle until a
+   * reconnect or operator action. Restarting is idempotent (runWorker ignores
+   * campaigns that are already working).
+   */
+  private startWorkerWatchdog(): void {
+    if (this.workerWatchdog) return;
+    this.workerWatchdog = setInterval(() => {
+      if (this.whatsapp.getStatus().state !== 'CONNECTED') return;
+      void this.resumeRunningWorkers().catch((error: unknown) => {
+        this.logger.warn({ err: error, accountId: this.accountId }, 'Campaign worker watchdog could not resume running campaigns');
+      });
+    }, 60_000);
+    this.workerWatchdog.unref?.();
+  }
+
+  /** The live socket, or an error when the connection is not usable right now. */
+  private requireSocket(): WASocket {
+    const socket = this.whatsapp.getSocket();
+    if (!socket || this.whatsapp.getStatus().state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
+    return socket;
+  }
+
+  private clearInFlight(campaignId: string, targetId: string): void {
+    this.inFlightTargets.delete(targetId);
+    if (this.activeWorkerTargets.get(campaignId) === targetId) this.activeWorkerTargets.delete(campaignId);
   }
 
   private async addJoinedGroupToCampaigns(group: { jid: string; name: string }): Promise<void> {
@@ -1183,7 +1241,33 @@ export class CampaignService {
   }
 
   private async work(id: string) {
+    // A transient database error must not end the campaign's worker for good:
+    // retry the pass after a pause. workPass() only returns when the campaign
+    // itself is no longer RUNNING.
     while (true) {
+      try {
+        await this.workPass(id);
+        return;
+      } catch (error) {
+        const activeTargetId = this.activeWorkerTargets.get(id);
+        if (activeTargetId) {
+          this.activeWorkerTargets.delete(id);
+          this.inFlightTargets.delete(activeTargetId);
+          try {
+            await db.update(campaignTargets).set({ status: 'QUEUED', errorMessage: null })
+              .where(and(eq(campaignTargets.id, activeTargetId), eq(campaignTargets.status, 'SENDING')));
+          } catch (releaseError) {
+            this.logger.warn({ err: releaseError, campaignId: id, targetId: activeTargetId }, 'Unable to release a target after a worker error');
+          }
+        }
+        this.logger.warn({ err: error, campaignId: id }, 'Campaign worker pass failed; retrying');
+        await this.waitForWorkerWakeup(id, 5_000);
+      }
+    }
+  }
+
+  private async workPass(id: string) {
+    workLoop: while (true) {
       const [campaign] = await db.select().from(campaigns).where(and(eq(campaigns.id, id), eq(campaigns.accountId, this.accountId))).limit(1);
       if (!campaign || campaign.status !== 'RUNNING') return;
       const statusMode = campaign.deliveryMode === 'GROUP_STATUS';
@@ -1330,6 +1414,7 @@ export class CampaignService {
         .returning({ id: campaignTargets.id });
       if (claimed.length === 0) continue;
       this.inFlightTargets.add(target.id);
+      this.activeWorkerTargets.set(id, target.id);
       // Consume the warm-up set by start()/runNow() once per worker pass, in
       // chunks so stop/pause/delete can wake the loop early.
       const warmupSeconds = this.pendingWarmups.get(id);
@@ -1350,12 +1435,12 @@ export class CampaignService {
           status: fresh?.status === 'STOPPED' ? 'CANCELLED' : 'QUEUED',
           errorMessage: fresh?.status === 'STOPPED' ? 'Campaign was stopped before this send.' : null,
         }).where(eq(campaignTargets.id, target.id));
-        this.inFlightTargets.delete(target.id);
+        this.clearInFlight(id, target.id);
         return;
       }
       if (this.whatsapp.getStatus().state !== 'CONNECTED') {
         await db.update(campaignTargets).set({ status: 'QUEUED', errorMessage: null }).where(eq(campaignTargets.id, target.id));
-        this.inFlightTargets.delete(target.id);
+        this.clearInFlight(id, target.id);
         return;
       }
       // Two accounts can read the same empty cooldown row between checks. The
@@ -1374,15 +1459,14 @@ export class CampaignService {
           scheduledAt: new Date(Date.now() + (statusMode ? drawStatusGroupCooldownMs() : drawGroupCooldownMs())).toISOString(),
           errorMessage: null,
         }).where(eq(campaignTargets.id, target.id));
-        this.inFlightTargets.delete(target.id);
+        this.clearInFlight(id, target.id);
         continue;
       }
       // Hoisted so the catch below can use it if loading the sources throws.
       let sources: Array<{ id: string; payload: string }> = [];
       try {
         sources = await this.loadOrderedSourcesForSend(id, campaign.sourceMessageReference, campaign.sourceAccountId ?? this.accountId);
-        const socket = this.whatsapp.getSocket();
-        if (!socket || this.whatsapp.getStatus().state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
+        this.requireSocket();
         if (statusMode) {
           // One status per group per pass, picked from the source pool. The
           // serial queue owns all pacing: the hourly goal spreads this send
@@ -1391,10 +1475,14 @@ export class CampaignService {
           const source = sources[Math.floor(Math.random() * sources.length)];
           const content = await this.statusContentFromPayload(source.payload);
           const sent = await this.enqueueAccountSend(async () => {
-            if (fallbackMessage) await this.sendFallbackMessage(socket, target.groupJid, content);
+            // Resolve the socket at send time: the queue may have waited past
+            // a disconnect/reconnect, so a socket captured earlier is stale.
+            if (fallbackMessage) await this.sendFallbackMessage(this.requireSocket(), target.groupJid, content);
             else await this.whatsapp.sendGroupStatus(target.groupJid, content);
           }, this.pacing.minSendGapSeconds * 1_000, id, budgetKind);
-          if (!sent) { await this.releaseInterruptedTarget(id, target.id); return; }
+          // Losing the hourly-goal race is not a reason to end the worker:
+          // release the target and wait for the next hour to open.
+          if (!sent) { await this.releaseInterruptedTarget(id, target.id); continue workLoop; }
         } else {
           for (const source of sources) {
             // Enforce the daily send budget per message. A campaign that hits the
@@ -1417,7 +1505,7 @@ export class CampaignService {
               // function boundaries.
               const caption = sourceContent.caption;
               const sent = await this.enqueueAccountSend(async () => {
-                await socket.sendMessage(target.groupJid, {
+                await this.requireSocket().sendMessage(target.groupJid, {
                   image: image.image,
                   caption,
                   mimetype: 'image/jpeg',
@@ -1426,7 +1514,7 @@ export class CampaignService {
                   height: image.height,
                 });
               }, this.pacing.minSendGapSeconds * 1_000, id, 'MESSAGE');
-              if (!sent) { await this.releaseInterruptedTarget(id, target.id); return; }
+              if (!sent) { await this.releaseInterruptedTarget(id, target.id); continue workLoop; }
             } else if (typeof sourceContent.videoDataUrl === 'string' && typeof sourceContent.caption === 'string') {
               const encoded = sourceContent.videoDataUrl.slice(sourceContent.videoDataUrl.indexOf(',') + 1);
               const video = Buffer.from(encoded, 'base64');
@@ -1435,15 +1523,15 @@ export class CampaignService {
               // our pipeline); Baileys computes one internally when jpegThumbnail
               // is omitted (see Utils/messages.js: requiresThumbnailComputation).
               const sent = await this.enqueueAccountSend(async () => {
-                await socket.sendMessage(target.groupJid, { video, caption, mimetype: 'video/mp4' });
+                await this.requireSocket().sendMessage(target.groupJid, { video, caption, mimetype: 'video/mp4' });
               }, this.pacing.minSendGapSeconds * 1_000, id, 'MESSAGE');
-              if (!sent) { await this.releaseInterruptedTarget(id, target.id); return; }
+              if (!sent) { await this.releaseInterruptedTarget(id, target.id); continue workLoop; }
             } else if (typeof sourceContent.text === 'string') {
               const text = sourceContent.text;
               const sent = await this.enqueueAccountSend(async () => {
-                await socket.sendMessage(target.groupJid, { text });
+                await this.requireSocket().sendMessage(target.groupJid, { text });
               }, this.pacing.minSendGapSeconds * 1_000, id, 'MESSAGE');
-              if (!sent) { await this.releaseInterruptedTarget(id, target.id); return; }
+              if (!sent) { await this.releaseInterruptedTarget(id, target.id); continue workLoop; }
             } else throw new Error('The stored source message is invalid.');
             // No wait here: every file is its own accounted send, so the queue
             // spaces a group's files exactly like any other consecutive sends.
@@ -1479,7 +1567,7 @@ export class CampaignService {
         if (this.consecutiveSendFailures >= CIRCUIT_BREAKER_CONSECUTIVE_FAILURES) await this.tripCircuitBreaker();
         await wait(this.pacing.failureGapSeconds() * 1_000);
       } finally {
-        this.inFlightTargets.delete(target.id);
+        this.clearInFlight(id, target.id);
       }
     }
   }
@@ -1529,7 +1617,7 @@ export class CampaignService {
         // Another send may have spent the hour's goal while this one waited
         // for the floor, so the count is re-read against the goal itself.
         if (plan && await sendsSince(this.accountId, plan.startIso()) >= plan.target(this.accountId, new Date())) return false;
-        await send();
+        await withTimeout(send(), this.pacing.sendTimeoutMs ?? SEND_TIMEOUT_MS, 'The WhatsApp send timed out.');
         this.lastSendAtMs = Date.now();
         await recordSend(this.accountId, kind);
         return true;

@@ -1525,3 +1525,153 @@ test('status posts and group messages share one hourly goal', async () => {
   await sharedService.stop(messageCampaign.id).catch(() => undefined);
   await sharedService.stop(statusCampaign.id).catch(() => undefined);
 });
+
+test('a campaign that loses the hourly goal race keeps its worker for the next hour', async () => {
+  const raceAccountId = `hourly-race-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: raceAccountId, name: `Hourly race ${raceAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  const jids = [`race-a-${randomUUID()}@g.us`, `race-b-${randomUUID()}@g.us`];
+  for (const jid of jids) await insertGroup(jid, `Race ${jid}`, undefined, raceAccountId);
+  let hourStart = new Date().toISOString();
+  const raceService = new CampaignService(whatsappStub, loggerStub, raceAccountId, {
+    minSendGapSeconds: 0,
+    failureGapSeconds: () => 0,
+    warmupSeconds: () => 0,
+    reconnectSettleMs: () => 0,
+    dailyBudgetResetMs: () => 60_000,
+    sendWindowDelayMs: () => 0,
+    hourlyPlan: { target: () => 1, spacingMs: () => 0, resetMs: () => 300, startIso: () => hourStart },
+  });
+  sentCalls.length = 0;
+  const campaignsToStop: string[] = [];
+  try {
+    for (const jid of jids) {
+      const source = await raceService.captureManualSource({ text: `Race ${jid}`, label: `Race ${jid}` });
+      const campaign = await raceService.create({
+        name: `Race ${jid}`, sourceMessageIds: [source.sources[0].id],
+        groupJids: [jid], schedule: { type: 'ONCE' },
+      } as never);
+      campaignsToStop.push(campaign.id);
+      await raceService.start(campaign.id);
+    }
+    // Both campaigns race for the same single-slot hour; one loses and must
+    // release its target without losing its worker.
+    const firstDeadline = Date.now() + 5_000;
+    for (;;) {
+      const sent = await db.select({ id: campaignTargets.id }).from(campaignTargets)
+        .where(and(inArray(campaignTargets.campaignId, campaignsToStop), eq(campaignTargets.status, 'SENT')));
+      if (sent.length === 1) break;
+      if (Date.now() >= firstDeadline) assert.fail('neither campaign sent in the first hour');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    // The next hour opens a fresh slot: the losing campaign must still be
+    // listening and deliver its queued target.
+    hourStart = new Date(Date.now() + 1).toISOString();
+    await Promise.all(campaignsToStop.map((campaignId) => waitForTargetsSent(campaignId, 5_000, 1)));
+  } finally {
+    for (const campaignId of campaignsToStop) await raceService.stop(campaignId).catch(() => undefined);
+  }
+});
+
+test('a hung WhatsApp send times out and fails its target without blocking later sends', async () => {
+  const timeoutAccountId = `send-timeout-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: timeoutAccountId, name: `Timeout ${timeoutAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  const jids = [`timeout-a-${randomUUID()}@g.us`, `timeout-b-${randomUUID()}@g.us`];
+  for (const jid of jids) await insertGroup(jid, `Timeout ${jid}`, undefined, timeoutAccountId);
+  let attempts = 0;
+  const delivered: string[] = [];
+  const timeoutStub = {
+    getSocket: () => ({
+      sendMessage: async (jid: string) => {
+        attempts += 1;
+        // The first send never settles, like a socket that died mid-request.
+        if (attempts === 1) return new Promise<void>(() => undefined);
+        delivered.push(jid);
+      },
+    }),
+    sendGroupStatus: async () => undefined,
+    participatingGroupJids: async () => jids,
+    getStatus: () => ({ state: 'CONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null }),
+    subscribe: () => noop,
+    subscribeGroupJoined: () => noop,
+  } as unknown as WhatsAppManager;
+  const timeoutService = new CampaignService(timeoutStub, loggerStub, timeoutAccountId, {
+    minSendGapSeconds: 0,
+    failureGapSeconds: () => 0,
+    warmupSeconds: () => 0,
+    reconnectSettleMs: () => 0,
+    dailyBudgetResetMs: () => 60_000,
+    sendWindowDelayMs: () => 0,
+    sendTimeoutMs: 100,
+  });
+  const source = await timeoutService.captureManualSource({ text: 'Timeout probe', label: 'Timeout probe' });
+  const campaign = await timeoutService.create({
+    name: 'Timeout probe', sourceMessageIds: [source.sources[0].id],
+    groupJids: jids, schedule: { type: 'ONCE' }, shuffleOrder: false,
+  } as never);
+  try {
+    await timeoutService.start(campaign.id);
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const rows = await db.select({ status: campaignTargets.status, errorMessage: campaignTargets.errorMessage }).from(campaignTargets)
+        .where(eq(campaignTargets.campaignId, campaign.id));
+      if (rows.some((row) => row.status === 'FAILED') && rows.some((row) => row.status === 'SENT')) break;
+      if (Date.now() >= deadline) assert.fail(`a timed-out send blocked the queue: ${JSON.stringify(rows)}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const rows = await db.select({ status: campaignTargets.status, errorMessage: campaignTargets.errorMessage }).from(campaignTargets)
+      .where(eq(campaignTargets.campaignId, campaign.id));
+    assert.equal(rows.find((row) => row.status === 'FAILED')?.errorMessage, 'The WhatsApp send timed out.');
+    assert.equal(delivered.length, 1, 'the target after the hung send still went out');
+  } finally {
+    await timeoutService.stop(campaign.id).catch(() => undefined);
+  }
+});
+
+test('a queued send resolves the socket at send time, not when the target was claimed', async () => {
+  const staleAccountId = `stale-socket-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: staleAccountId, name: `Stale ${staleAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  const jid = `stale-${randomUUID()}@g.us`;
+  await insertGroup(jid, 'Stale socket group', undefined, staleAccountId);
+  const usedSockets: string[] = [];
+  let currentSocket = 'before-reconnect';
+  const staleStub = {
+    getSocket: () => ({
+      sendMessage: async () => { usedSockets.push(currentSocket); },
+    }),
+    sendGroupStatus: async () => undefined,
+    participatingGroupJids: async () => [jid],
+    getStatus: () => ({ state: 'CONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null }),
+    subscribe: () => noop,
+    subscribeGroupJoined: () => noop,
+  } as unknown as WhatsAppManager;
+  let pendingWindowDelayMs = 200;
+  const staleService = new CampaignService(staleStub, loggerStub, staleAccountId, {
+    minSendGapSeconds: 0,
+    failureGapSeconds: () => 0,
+    warmupSeconds: () => 0,
+    reconnectSettleMs: () => 0,
+    dailyBudgetResetMs: () => 60_000,
+    sendWindowDelayMs: () => {
+      const value = pendingWindowDelayMs;
+      pendingWindowDelayMs = 0;
+      return value;
+    },
+  });
+  const source = await staleService.captureManualSource({ text: 'Stale socket probe', label: 'Stale socket probe' });
+  const campaign = await staleService.create({
+    name: 'Stale socket probe', sourceMessageIds: [source.sources[0].id],
+    groupJids: [jid], schedule: { type: 'ONCE' },
+  } as never);
+  try {
+    await staleService.start(campaign.id);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    currentSocket = 'after-reconnect';
+    await waitForTargetsSent(campaign.id, 5_000, 1);
+    assert.deepEqual(usedSockets, ['after-reconnect'], 'the send must use the socket that is live after the wait');
+  } finally {
+    await staleService.stop(campaign.id).catch(() => undefined);
+  }
+});
