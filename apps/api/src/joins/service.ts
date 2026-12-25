@@ -40,11 +40,24 @@ export class JoinQueueService {
 
   public start(): void {
     this.stop();
-    this.timer = setInterval(() => void this.processNextDue(), TICK_MS);
+    this.timer = setInterval(() => { void this.runTick(); }, TICK_MS);
     // The queue is a background service; a pending tick must never keep the
     // process (or a test runner) alive.
     this.timer.unref?.();
-    void this.processNextDue();
+    void this.runTick();
+  }
+
+  /**
+   * One timer tick that never rejects: a database error during a background
+   * join check must not become an unhandled rejection that kills the API
+   * process, and the next minute's tick retries anyway.
+   */
+  private async runTick(): Promise<void> {
+    try {
+      await this.processNextDue();
+    } catch (error) {
+      this.logger.warn({ err: error, accountId: this.accountId }, 'Join queue tick failed; the next tick will retry');
+    }
   }
 
   public stop(): void {

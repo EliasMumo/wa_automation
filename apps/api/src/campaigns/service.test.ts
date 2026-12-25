@@ -1675,3 +1675,118 @@ test('a queued send resolves the socket at send time, not when the target was cl
     await staleService.stop(campaign.id).catch(() => undefined);
   }
 });
+
+test('group-specific rejections fail their target without tripping the account circuit breaker', async () => {
+  const rejectionAccountId = `status-reject-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: rejectionAccountId, name: `Reject ${rejectionAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  const rejectJids = Array.from({ length: 5 }, (_, index) => `reject-${index}-${randomUUID()}@g.us`);
+  const okJid = `reject-ok-${randomUUID()}@g.us`;
+  const allJids = [...rejectJids, okJid];
+  for (const jid of allJids) await insertGroup(jid, `Reject ${jid}`, undefined, rejectionAccountId);
+  const delivered: string[] = [];
+  const rejectionStub = {
+    getSocket: () => ({ sendMessage: async () => undefined }),
+    sendGroupStatus: async (jid: string) => {
+      if (jid !== okJid) throw new Error('forbidden');
+      delivered.push(jid);
+    },
+    participatingGroupJids: async () => allJids,
+    getStatus: () => ({ state: 'CONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null }),
+    subscribe: () => noop,
+    subscribeGroupJoined: () => noop,
+  } as unknown as WhatsAppManager;
+  const rejectionService = new CampaignService(rejectionStub, loggerStub, rejectionAccountId, {
+    minSendGapSeconds: 0,
+    failureGapSeconds: () => 0,
+    warmupSeconds: () => 0,
+    reconnectSettleMs: () => 0,
+    dailyBudgetResetMs: () => 60_000,
+    sendWindowDelayMs: () => 0,
+  });
+  const captured = await rejectionService.captureManualSource({ text: 'Reject probe', label: 'Reject probe' });
+  const campaign = await rejectionService.create({
+    name: 'Reject probe', sourceMessageIds: [captured.sources[0].id],
+    groupJids: allJids, deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' }, shuffleOrder: false,
+  } as never);
+  try {
+    await rejectionService.start(campaign.id);
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const rows = await db.select({ status: campaignTargets.status }).from(campaignTargets)
+        .where(eq(campaignTargets.campaignId, campaign.id));
+      if (rows.length === allJids.length && rows.every((row) => row.status === 'FAILED' || row.status === 'SENT')) break;
+      if (Date.now() >= deadline) assert.fail(`status targets did not settle: ${JSON.stringify(rows)}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const rows = await db.select({ status: campaignTargets.status }).from(campaignTargets)
+      .where(eq(campaignTargets.campaignId, campaign.id));
+    assert.equal(rows.filter((row) => row.status === 'FAILED').length, 5);
+    assert.equal(rows.filter((row) => row.status === 'SENT').length, 1);
+    assert.deepEqual(delivered, [okJid], 'the campaign must keep delivering to healthy groups');
+    const [row] = await db.select({ status: campaigns.status }).from(campaigns).where(eq(campaigns.id, campaign.id));
+    assert.notEqual(row.status, 'PAUSED', 'five group-level rejections must not auto-pause the campaign');
+    assert.equal(rejectionService.getCircuitWarning(), null);
+  } finally {
+    await rejectionService.stop(campaign.id).catch(() => undefined);
+  }
+});
+
+test('a status target that loses the hourly goal race releases its group reservation', async () => {
+  const raceAccountId = `status-race-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: raceAccountId, name: `Status race ${raceAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  const jids = [`status-race-a-${randomUUID()}@g.us`, `status-race-b-${randomUUID()}@g.us`];
+  for (const jid of jids) await insertGroup(jid, `Status race ${jid}`, undefined, raceAccountId);
+  const delivered: string[] = [];
+  const slowStatusStub = {
+    getSocket: () => ({ sendMessage: async () => undefined }),
+    sendGroupStatus: async (jid: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      delivered.push(jid);
+    },
+    participatingGroupJids: async () => jids,
+    getStatus: () => ({ state: 'CONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null }),
+    subscribe: () => noop,
+    subscribeGroupJoined: () => noop,
+  } as unknown as WhatsAppManager;
+  const raceService = new CampaignService(slowStatusStub, loggerStub, raceAccountId, {
+    minSendGapSeconds: 0,
+    failureGapSeconds: () => 0,
+    warmupSeconds: () => 0,
+    reconnectSettleMs: () => 0,
+    dailyBudgetResetMs: () => 60_000,
+    sendWindowDelayMs: () => 0,
+    hourlyPlan: { target: () => 1, spacingMs: () => 0, resetMs: () => 60_000, startIso: () => timestamp },
+  });
+  const campaignsToStop: string[] = [];
+  try {
+    for (const jid of jids) {
+      const source = await raceService.captureManualSource({ text: `Status race ${jid}`, label: `Status race ${jid}` });
+      const campaign = await raceService.create({
+        name: `Status race ${jid}`, sourceMessageIds: [source.sources[0].id],
+        groupJids: [jid], deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
+      } as never);
+      campaignsToStop.push(campaign.id);
+    }
+    await Promise.all(campaignsToStop.map((id) => raceService.start(id)));
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const rows = await db.select({
+        jid: campaignTargets.groupJid, status: campaignTargets.status, attemptCount: campaignTargets.attemptCount,
+      }).from(campaignTargets).where(inArray(campaignTargets.campaignId, campaignsToStop));
+      if (rows.length === 2 && rows.every((row) => row.attemptCount >= 1)
+        && rows.some((row) => row.status === 'SENT') && rows.some((row) => row.status === 'QUEUED')) {
+        const loser = rows.find((row) => row.status === 'QUEUED')!;
+        const [activity] = await db.select().from(groupActivity).where(eq(groupActivity.groupJid, loser.jid));
+        assert.equal(activity?.lastStatusSentAt ?? null, null, 'no send happened, so the group must not keep a cooldown reservation');
+        break;
+      }
+      if (Date.now() >= deadline) assert.fail(`status race did not settle: ${JSON.stringify(rows)}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(delivered.length, 1, 'only one status may go out against a goal of 1');
+  } finally {
+    for (const campaignId of campaignsToStop) await raceService.stop(campaignId).catch(() => undefined);
+  }
+});

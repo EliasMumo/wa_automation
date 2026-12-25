@@ -12,7 +12,7 @@ import type { GroupStatusContent } from '../whatsapp/group-status.js';
 import { CIRCUIT_BREAKER_CONSECUTIVE_FAILURES, dailySendLimit, drawCampaignWarmupSeconds, drawFailureGapSeconds, drawGroupCooldownMs, drawGroupGraceMs, drawReconnectSettleSeconds, drawStatusGroupCooldownMs, FAILURE_GAP, GROUP_COOLDOWN, millisecondsUntilDailyBudgetResets, RECONNECT_FLAP_SECONDS, recordSend, SEND_FLOOR_SECONDS, sendsSince, sendsTodayForKind, STATUS_GROUP_COOLDOWN, type SendKind } from '../safety/limits.js';
 import { eastAfricaHourStartIso, hourlySendTarget, millisecondsUntilNextHour, millisecondsUntilSendHourOpens } from '../safety/send-plan.js';
 import { canDeliverTarget, cooldownWarnings, type CampaignSchedule, validateExplicitTargets, validateSchedule } from './policy.js';
-import { lastGroupSend, recordGroupSend, reserveGroupSend } from './group-activity.js';
+import { lastGroupSend, recordGroupSend, releaseGroupReservation, reserveGroupSend } from './group-activity.js';
 import { withDistributionLock } from './coordinator.js';
 
 const now = () => new Date().toISOString();
@@ -34,6 +34,18 @@ function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: stri
   return Promise.race([promise, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
   });
+}
+
+/**
+ * Stanza rejections that belong to the target group itself (the account cannot
+ * post there, or the group no longer exists). They fail that one target but say
+ * nothing about the account's connection, so they must not count toward the
+ * circuit breaker that pauses every running campaign.
+ */
+const TARGET_REJECTION_ERRORS = /^(forbidden|item-not-found|not-acceptable|gone|conflict)$/i;
+
+function isTargetRejection(message: string): boolean {
+  return TARGET_REJECTION_ERRORS.test(message.trim());
 }
 
 /**
@@ -119,7 +131,7 @@ export const DEFAULT_PACING: CampaignPacing = {
   reconnectFlapSeconds: RECONNECT_FLAP_SECONDS,
   // The budget refills at UTC midnight (03:00 EAT) inside the quiet hours, so
   // the resume waits for a sending hour to open as well: a resumed campaign
-  // starts delivering immediately instead of holding a claimed row until 16:00.
+  // starts delivering immediately instead of holding a claimed row until 07:00.
   dailyBudgetResetMs: () => Math.max(millisecondsUntilDailyBudgetResets(), millisecondsUntilSendHourOpens()),
   sendWindowDelayMs: () => millisecondsUntilSendHourOpens(),
   statusReconcileIntervalMs: 10 * 60_000,
@@ -354,7 +366,9 @@ export class CampaignService {
           this.settleTimer = setTimeout(() => {
             this.settleTimer = null;
             this.settleUntilMs = null;
-            void this.resumeRunningWorkers();
+            void this.resumeRunningWorkers().catch((error: unknown) => {
+              this.logger.warn({ err: error, accountId: this.accountId }, 'Unable to resume running campaigns after the settle window');
+            });
           }, settleMs);
           this.settleTimer.unref?.();
         } else {
@@ -363,8 +377,14 @@ export class CampaignService {
       }
       this.lastConnectionState = status.state;
       if (status.state === 'CONNECTED') {
-        void this.resumeRunningWorkers();
-        void this.sweepAutoResumes();
+        // A background failure here must never become an unhandled rejection
+        // that takes the whole API process down.
+        void this.resumeRunningWorkers().catch((error: unknown) => {
+          this.logger.warn({ err: error, accountId: this.accountId }, 'Unable to resume running campaigns after connecting');
+        });
+        void this.sweepAutoResumes().catch((error: unknown) => {
+          this.logger.warn({ err: error, accountId: this.accountId }, 'Unable to sweep pending budget auto-resumes');
+        });
       }
     });
     this.whatsapp.subscribeGroupJoined((group) => this.addJoinedGroupToCampaigns(group));
@@ -1454,6 +1474,8 @@ export class CampaignService {
         ? await reserveGroupSend(target.groupJid, 'MESSAGE', reservationAt, GROUP_COOLDOWN.minHours * 3_600_000)
         : true;
       if (!statusReserved || !messageReserved) {
+        if (statusMode && statusReserved) await releaseGroupReservation(target.groupJid, 'STATUS', reservationAt);
+        if ((!statusMode || fallbackMessage) && messageReserved) await releaseGroupReservation(target.groupJid, 'MESSAGE', reservationAt);
         await db.update(campaignTargets).set({
           status: 'WAITING',
           scheduledAt: new Date(Date.now() + (statusMode ? drawStatusGroupCooldownMs() : drawGroupCooldownMs())).toISOString(),
@@ -1481,9 +1503,15 @@ export class CampaignService {
             else await this.whatsapp.sendGroupStatus(target.groupJid, content);
           }, this.pacing.minSendGapSeconds * 1_000, id, budgetKind);
           // Losing the hourly-goal race is not a reason to end the worker:
-          // release the target and wait for the next hour to open.
-          if (!sent) { await this.releaseInterruptedTarget(id, target.id); continue workLoop; }
+          // release the target and wait for the next hour to open. No send
+          // happened, so the group must not keep the cooldown reservation.
+          if (!sent) {
+            await this.releaseReservations(target.groupJid, statusMode, fallbackMessage, reservationAt);
+            await this.releaseInterruptedTarget(id, target.id);
+            continue workLoop;
+          }
         } else {
+          let sentAny = false;
           for (const source of sources) {
             // Enforce the daily send budget per message. A campaign that hits the
             // limit mid-file pauses itself so nothing further goes out until the
@@ -1492,6 +1520,7 @@ export class CampaignService {
             if (await sendsTodayForKind(this.accountId, 'MESSAGE') >= dailySendLimit('MESSAGE')) {
               await db.update(campaignTargets).set({ status: 'QUEUED', errorMessage: 'Daily message budget reached; queued for the next run.' })
                 .where(eq(campaignTargets.id, target.id));
+              if (!sentAny) await this.releaseReservations(target.groupJid, statusMode, fallbackMessage, reservationAt);
               await this.pauseForDailyBudget(id, 'MESSAGE');
               return;
             }
@@ -1514,7 +1543,11 @@ export class CampaignService {
                   height: image.height,
                 });
               }, this.pacing.minSendGapSeconds * 1_000, id, 'MESSAGE');
-              if (!sent) { await this.releaseInterruptedTarget(id, target.id); continue workLoop; }
+              if (!sent) {
+                if (!sentAny) await this.releaseReservations(target.groupJid, statusMode, fallbackMessage, reservationAt);
+                await this.releaseInterruptedTarget(id, target.id);
+                continue workLoop;
+              }
             } else if (typeof sourceContent.videoDataUrl === 'string' && typeof sourceContent.caption === 'string') {
               const encoded = sourceContent.videoDataUrl.slice(sourceContent.videoDataUrl.indexOf(',') + 1);
               const video = Buffer.from(encoded, 'base64');
@@ -1525,14 +1558,23 @@ export class CampaignService {
               const sent = await this.enqueueAccountSend(async () => {
                 await this.requireSocket().sendMessage(target.groupJid, { video, caption, mimetype: 'video/mp4' });
               }, this.pacing.minSendGapSeconds * 1_000, id, 'MESSAGE');
-              if (!sent) { await this.releaseInterruptedTarget(id, target.id); continue workLoop; }
+              if (!sent) {
+                if (!sentAny) await this.releaseReservations(target.groupJid, statusMode, fallbackMessage, reservationAt);
+                await this.releaseInterruptedTarget(id, target.id);
+                continue workLoop;
+              }
             } else if (typeof sourceContent.text === 'string') {
               const text = sourceContent.text;
               const sent = await this.enqueueAccountSend(async () => {
                 await this.requireSocket().sendMessage(target.groupJid, { text });
               }, this.pacing.minSendGapSeconds * 1_000, id, 'MESSAGE');
-              if (!sent) { await this.releaseInterruptedTarget(id, target.id); continue workLoop; }
+              if (!sent) {
+                if (!sentAny) await this.releaseReservations(target.groupJid, statusMode, fallbackMessage, reservationAt);
+                await this.releaseInterruptedTarget(id, target.id);
+                continue workLoop;
+              }
             } else throw new Error('The stored source message is invalid.');
+            sentAny = true;
             // No wait here: every file is its own accounted send, so the queue
             // spaces a group's files exactly like any other consecutive sends.
           }
@@ -1560,11 +1602,14 @@ export class CampaignService {
         // A failed send still yields a random gap before the next group is
         // attempted, so a failing run cannot speed up into a detectable
         // pattern.
-        // Consecutive failures count toward the account circuit breaker. Any
-        // single success resets the count, so only an unbroken failing run
-        // (a dead connection, a restricted account) pauses the campaigns.
-        this.consecutiveSendFailures += 1;
-        if (this.consecutiveSendFailures >= CIRCUIT_BREAKER_CONSECUTIVE_FAILURES) await this.tripCircuitBreaker();
+        // Consecutive account-level failures count toward the circuit breaker;
+        // a single success resets the count. A group-specific stanza rejection
+        // (forbidden, item-not-found, ...) fails only this target and must not
+        // pause every running campaign of the account.
+        if (!isTargetRejection(message)) {
+          this.consecutiveSendFailures += 1;
+          if (this.consecutiveSendFailures >= CIRCUIT_BREAKER_CONSECUTIVE_FAILURES) await this.tripCircuitBreaker();
+        }
         await wait(this.pacing.failureGapSeconds() * 1_000);
       } finally {
         this.clearInFlight(id, target.id);
@@ -1654,6 +1699,17 @@ export class CampaignService {
     return Math.max(1, plan.resetMs(at));
   }
 
+  /** Cancel cooldown reservations for a target whose send never fired. */
+  private async releaseReservations(
+    groupJid: string,
+    statusMode: boolean,
+    fallbackMessage: boolean,
+    reservationAt: string,
+  ): Promise<void> {
+    if (statusMode) await releaseGroupReservation(groupJid, 'STATUS', reservationAt);
+    if (!statusMode || fallbackMessage) await releaseGroupReservation(groupJid, 'MESSAGE', reservationAt);
+  }
+
   private async releaseInterruptedTarget(campaignId: string, targetId: string): Promise<void> {
     const [campaign] = await db.select({ status: campaigns.status }).from(campaigns)
       .where(and(eq(campaigns.id, campaignId), eq(campaigns.accountId, this.accountId))).limit(1);
@@ -1700,7 +1756,10 @@ export class CampaignService {
     const remainingMs = Math.max(1, Date.parse(resumeAt) - Date.now());
     const timer = setTimeout(() => {
       this.autoResumeTimers.delete(id);
-      void this.applyAutoResume(id);
+      void this.applyAutoResume(id).catch((error: unknown) => {
+        this.logger.warn({ err: error, accountId: this.accountId, campaignId: id }, 'Unable to apply the daily-budget auto-resume');
+        this.armAutoResume(id, new Date(Date.now() + 60_000).toISOString());
+      });
     }, Math.min(remainingMs, 15 * 60_000));
     timer.unref?.();
     this.autoResumeTimers.set(id, timer);

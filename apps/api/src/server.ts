@@ -34,6 +34,15 @@ const app = Fastify({
   trustProxy: config.NODE_ENV === 'production',
 });
 
+// A stray async rejection from a background service (reconnect, join tick,
+// campaign timer) must be logged instead of terminating the API process and
+// every running campaign with it: Node turns unhandled rejections into crashes
+// by default. Handlers are still expected to catch their own errors; this is
+// the last line of defense.
+process.on('unhandledRejection', (reason) => {
+  app.log.error({ err: reason }, 'Unhandled promise rejection; keeping the service running');
+});
+
 // The built dashboard is served by this same local API. This removes the
 // fragile requirement to keep a separate Vite development server alive.
 const dashboardDirectory = resolve(fileURLToPath(new URL('../../web/dist/', import.meta.url)));

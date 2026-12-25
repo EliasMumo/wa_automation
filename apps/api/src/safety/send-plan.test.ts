@@ -29,20 +29,18 @@ function targetsAcrossHours(accountId: string, hour: number, days = 120): number
   return values;
 }
 
-test('the day is split into a slow wind-down, a steady evening and a slower night', () => {
-  assert.equal(bandAtMinute(0)?.perHour, 10, '00:00 is the wind-down');
-  assert.equal(bandAtMinute(119)?.perHour, 10, '01:59 is still the wind-down');
-  assert.equal(bandAtMinute(120), null, '02:00 starts the quiet hours');
-  assert.equal(bandAtMinute(15 * 60 + 59), null, '15:59 is still quiet');
-  assert.equal(bandAtMinute(16 * 60)?.perHour, 15, '16:00 opens the steady band');
-  assert.equal(bandAtMinute(18 * 60 + 59)?.perHour, 15, '18:59 is still steady');
+test('the day is split into a daytime band, an evening band and an overnight quiet stretch', () => {
+  assert.equal(bandAtMinute(0), null, '00:00 starts the quiet hours');
+  assert.equal(bandAtMinute(6 * 60 + 59), null, '06:59 is still quiet');
+  assert.equal(bandAtMinute(7 * 60)?.perHour, 15, '07:00 opens the daytime band');
+  assert.equal(bandAtMinute(18 * 60 + 59)?.perHour, 15, '18:59 is still daytime');
   assert.equal(bandAtMinute(19 * 60)?.perHour, 18, '19:00 opens the evening band');
   assert.equal(bandAtMinute(1439)?.perHour, 18, '23:59 is still the evening band');
-  assert.equal(bandAtMinute(1440)?.perHour, 10, 'minutes wrap at midnight');
+  assert.equal(bandAtMinute(1440), null, 'minutes wrap to midnight and the quiet hours');
 });
 
 test('quiet hours have no goal, so nothing may send in them', () => {
-  for (let hour = 2; hour < 16; hour += 1) {
+  for (let hour = 0; hour < 7; hour += 1) {
     assert.equal(hourlySendTarget('main', eat(hour)), 0, `${hour}:00 must stay quiet`);
   }
 });
@@ -62,13 +60,11 @@ test('the jitter draw stays inside its frozen range', () => {
   assert.ok(HOUR_JITTER.min < 1 && HOUR_JITTER.max > 1, 'jitter must swing both ways');
 });
 
-test('the steady band aims at 15 an hour and the wind-down at 10', () => {
-  for (const hour of [17, 18]) {
-    const steady = targetsAcrossHours('main', hour);
-    assert.ok(steady.every((value) => value >= 12 && value <= 18), `steady hours must stay near 15, got ${JSON.stringify([...new Set(steady)].sort((a, b) => a - b))}`);
+test('the daytime band aims at 15 an hour through the morning and afternoon', () => {
+  for (const hour of [7, 8, 12, 15, 17, 18]) {
+    const daytime = targetsAcrossHours('main', hour);
+    assert.ok(daytime.every((value) => value >= 12 && value <= 18), `daytime hours must stay near 15, got ${JSON.stringify([...new Set(daytime)].sort((a, b) => a - b))}`);
   }
-  const windDown = targetsAcrossHours('main', 1);
-  assert.ok(windDown.every((value) => value >= 8 && value <= 12), `wind-down hours must stay near 10, got ${JSON.stringify([...new Set(windDown)].sort((a, b) => a - b))}`);
 });
 
 test('the goal is stable within an hour and across restarts, and differs per account', () => {
@@ -90,15 +86,14 @@ test('hour boundaries follow East Africa time, not the server zone', () => {
 
 test('millisecondsUntilSendHourOpens reports the quiet hours and is 0 inside a sending hour', () => {
   assert.equal(millisecondsUntilSendHourOpens(eat(20)), 0);
-  assert.equal(millisecondsUntilSendHourOpens(eat(16)), 0);
-  assert.equal(millisecondsUntilSendHourOpens(eat(1)), 0);
-  assert.equal(millisecondsUntilSendHourOpens(eat(15, 30)), 30 * 60_000, 'quiet until 16:00');
-  // 03:00 waits out the long quiet stretch, across midnight.
-  assert.equal(millisecondsUntilSendHourOpens(eat(3)), 13 * 3_600_000, 'quiet until 16:00 the same day');
-  assert.equal(millisecondsUntilSendHourOpens(eat(23, 30)), 0, 'the evening band runs into the wind-down after midnight');
+  assert.equal(millisecondsUntilSendHourOpens(eat(7)), 0);
+  assert.equal(millisecondsUntilSendHourOpens(eat(0)), 7 * 3_600_000, 'quiet until 07:00');
+  assert.equal(millisecondsUntilSendHourOpens(eat(1)), 6 * 3_600_000, 'quiet until 07:00 the same day');
+  assert.equal(millisecondsUntilSendHourOpens(eat(6, 30)), 30 * 60_000, 'quiet until 07:00');
+  assert.equal(millisecondsUntilSendHourOpens(eat(23, 30)), 0, 'the evening band runs until midnight');
 });
 
-test('every band is ordered, inside the day, and leaves 14 quiet hours', () => {
+test('every band is ordered, inside the day, and leaves 7 quiet hours', () => {
   let previousEnd = 0;
   for (const band of SEND_BANDS) {
     assert.ok(band.startMinute >= previousEnd, 'bands must not overlap');
@@ -106,5 +101,5 @@ test('every band is ordered, inside the day, and leaves 14 quiet hours', () => {
     previousEnd = band.endMinute;
   }
   const activeMinutes = SEND_BANDS.reduce((total, band) => total + band.endMinute - band.startMinute, 0);
-  assert.equal(activeMinutes, 10 * 60, 'sending spans 10 hours, so the account rests for 14');
+  assert.equal(activeMinutes, 17 * 60, 'sending spans 17 hours, so the account rests from 00:00 to 07:00');
 });

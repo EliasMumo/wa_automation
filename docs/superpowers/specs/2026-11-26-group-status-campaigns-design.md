@@ -335,9 +335,12 @@ In `CampaignService.work()`:
   from outside the app have `joinedAt = null` and therefore get no grace.
 - Permission refusals: the local `groups` table stores no admin/announcement
   flag, so announce-only groups where the account cannot post are not filtered
-  proactively. A refused post is a normal failure and counts toward the
-  account-wide circuit breaker; the operator excludes the group after the first
-  failure. The spike (§9.2) includes this case.
+  proactively. A refused post fails that target; group-level stanza rejections
+  (`forbidden`, `item-not-found`, `not-acceptable`, `gone`, `conflict`) do not
+  count toward the account-wide circuit breaker, because they say nothing about
+  the connection and must not pause the campaign's other targets. The operator
+  excludes the group after the first failure. The spike (§9.2) includes this
+  case.
 - Send: pick one source at random from the campaign's ordered source list. Build
   its payload, then call `whatsapp.sendGroupStatus(groupJid, content)` **inside**
   `enqueueAccountSend`, exactly like a normal send. This preserves the serial
@@ -346,7 +349,14 @@ In `CampaignService.work()`:
 - Success: mark the target `SENT` with `sentAt`, set
   `groups.last_status_sent_at`, and reset the consecutive-failure counter.
 - Failure: mark the target `FAILED` with the error; increment the failure streak
-  and trip the circuit breaker after 5 consecutive failures, exactly as today.
+  and trip the circuit breaker after 5 consecutive account-level failures,
+  exactly as today. A target-level stanza rejection is recorded on the target
+  without incrementing the streak.
+- Cooldown reservation: the send reservation is taken before queueing (so two
+  accounts cannot both send to the same group). If the queued send never fires
+  (the hourly goal was spent, or the campaign left `RUNNING` before it fired),
+  the reservation is released so the group is not parked for 48–96 h for a send
+  that never happened.
 - A status campaign that reaches the 300/day budget auto-pauses and auto-resumes
   through the existing `pauseForDailyBudget`/`applyAutoResume` path.
 - The per-target loop that sends every source in message mode does not apply to
@@ -454,7 +464,8 @@ message fallback so every group is reached.
   Its cooldown uses the later of the two timestamps plus the status 48–96 h
   draw, so the status cadence and the normal message cooldown are both
   respected.
-- A fallback failure counts toward the same circuit breaker.
+- A fallback failure counts toward the same circuit breaker unless it is a
+  target-level stanza rejection.
 - The dashboard marks Community-linked groups and shows how many status-campaign
   targets will receive a message instead of a status.
 - Semantics note: a Community group receives a chat message, not a 24-hour

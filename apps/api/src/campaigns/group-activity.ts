@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { db } from '../db/client.js';
 import { groupActivity } from '../db/schema.js';
 
@@ -38,6 +38,22 @@ export async function reserveGroupSend(
     RETURNING group_jid
   `);
   return rows.length > 0;
+}
+
+/**
+ * Undo a reservation that never led to a send (the hourly goal was spent or
+ * the campaign left RUNNING before the queue fired). The timestamp compare
+ * keeps a later real send or another account's reservation intact.
+ */
+export async function releaseGroupReservation(
+  groupJid: string,
+  kind: 'MESSAGE' | 'STATUS',
+  reservedAt: string,
+): Promise<void> {
+  const column = kind === 'STATUS' ? groupActivity.lastStatusSentAt : groupActivity.lastCampaignSentAt;
+  const stamp = kind === 'STATUS' ? { lastStatusSentAt: null } : { lastCampaignSentAt: null };
+  await db.update(groupActivity).set({ ...stamp, updatedAt: new Date().toISOString() })
+    .where(and(eq(groupActivity.groupJid, groupJid), eq(column, reservedAt)));
 }
 
 /** Record a delivery so every account honors the group's cooldown. */

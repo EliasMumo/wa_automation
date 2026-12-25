@@ -23,16 +23,15 @@ export function joinRoutes(accounts: AccountService) {
         // Kick the processor so a freshly pasted list starts joining promptly
         // instead of waiting for the next minute tick. An onboarding account
         // uses its stage policy and today's quiet blocks; the pause is checked
-        // inside processNextDue.
-        if (runtime.onboarding) {
-          const snapshot = await runtime.onboarding.snapshot();
-          void runtime.joins.processNextDue(
-            policyFor(snapshot.stage, false),
-            snapshot.quietBlocks,
-          );
-        } else {
-          void runtime.joins.processNextDue();
-        }
+        // inside processNextDue. The kick runs in the background, so a failure
+        // there must be logged rather than escape as an unhandled rejection.
+        const snapshot = runtime.onboarding ? await runtime.onboarding.snapshot() : null;
+        const kick = snapshot
+          ? runtime.joins.processNextDue(policyFor(snapshot.stage, false), snapshot.quietBlocks)
+          : runtime.joins.processNextDue();
+        void kick.catch((error: unknown) => {
+          app.log.warn({ err: error }, 'Unable to kick the join queue after enqueue');
+        });
         return result;
       } catch (error) {
         return reply.code(400).send({ message: error instanceof Error ? error.message : 'Could not queue the links.' });

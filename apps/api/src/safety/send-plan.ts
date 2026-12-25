@@ -6,9 +6,8 @@
  * Instead every hour has a goal drawn once for that hour, and the campaign
  * queue spreads the goal's sends across the remaining minutes of the hour. So
  * one hour can deliver 22 groups and the next only 14, and no rate holds for
- * long. Quiet hours are part of the plan: nothing sends between 02:00 and
- * 16:00 East Africa Time, which is both when real traffic is lowest and what a
- * person's night looks like.
+ * long. Quiet hours are part of the plan: nothing sends between 00:00 and
+ * 07:00 East Africa Time, the seven overnight hours the account rests.
  *
  * Everything here is frozen and derived from the clock, never stored: the same
  * account in the same hour always gets the same goal, so a restart resumes the
@@ -28,13 +27,12 @@ export type SendBand = {
 export const SEND_TIMEZONE = 'Africa/Nairobi';
 
 /**
- * The day's sending bands. 02:00-16:00 is deliberately absent: those hours are
- * quiet, which rests the account for 14 hours and concentrates the day's
- * traffic where messaging actually happens.
+ * The day's sending bands. 00:00-07:00 is deliberately absent: those seven
+ * hours are quiet, so the account rests overnight and sends through the rest
+ * of the day.
  */
 export const SEND_BANDS: readonly SendBand[] = [
-  { startMinute: 0, endMinute: 2 * 60, perHour: 10 }, // 00:00-02:00 wind-down
-  { startMinute: 16 * 60, endMinute: 19 * 60, perHour: 15 }, // 16:00-19:00 steady
+  { startMinute: 7 * 60, endMinute: 19 * 60, perHour: 15 }, // 07:00-19:00 daytime
   // The evening run stays deliberately slower than the old 25/hour plan: the
   // spike hours are the ones most likely to read as automated, so no hour
   // climbs above the jittered 18/hour goal.
@@ -88,9 +86,9 @@ export function millisecondsUntilNextHour(at: Date = new Date()): number {
 
 /**
  * Sends the account may deliver in the hour containing `at`, or 0 during a
- * quiet hour. The band's rate is scaled by a per-hour multiplier: 19:00-24:00
- * aims at 18/hour and lands between 14 and 22. Accounts draw independently, so
- * linked accounts never send at the same rate.
+ * quiet hour. The band's rate is scaled by a per-hour multiplier: 07:00-19:00
+ * aims at 15/hour (12-18) and 19:00-24:00 aims at 18/hour (14-22). Accounts
+ * draw independently, so linked accounts never send at the same rate.
  */
 export function hourlySendTarget(accountId: string, at: Date = new Date()): number {
   const start = eastAfricaHourStart(at);
